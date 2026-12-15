@@ -16,7 +16,7 @@ def roots(db):
     }
 
 
-def scan(db, folders):
+def scan(db, folders, *, rename=None):
     indexed = roots(db)
     watched = []
     for parent in sorted({p.parent for p in indexed.union(map(Path, folders))}):
@@ -27,7 +27,14 @@ def scan(db, folders):
             check_location(root)
             # The last file leaving inbox is normal. Keep the library's
             # existing empty-volume guard intact.
-            scan_root(db, root, False, watched=watched, allow_empty=name == "inbox")
+            scan_root(
+                db,
+                root,
+                False,
+                watched=watched,
+                allow_empty=name == "inbox",
+                rename=rename,
+            )
     return watched
 
 
@@ -111,7 +118,7 @@ def relocating(db, moves):
                 WHERE path=? AND sha256=? AND available=1""",
                 (
                     str(target),
-                    str(target.parent),
+                    row["root"] if target.parent == path.parent else str(target.parent),
                     info.st_mtime_ns,
                     info.st_ctime_ns,
                     str(path),
@@ -120,6 +127,7 @@ def relocating(db, moves):
             )
             if updated.rowcount != 1:
                 raise conflict("source_changed")
+        return len(moves)
 
     committed = False
     try:

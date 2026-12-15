@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from . import inbox
+from . import inbox, naming
 from .catalog import checked_stamp, connect, scan_root, verified_stamp
 from .errors import LibraryError, conflict
 from .exchange import check_capacity, match, read_tracks, write_playlist
@@ -58,11 +58,36 @@ class Library:
     def __exit__(self, *exc):
         self.db.close()
 
-    def scan(self, root, *, verify=False):
-        return scan_root(self.db, root, verify)
+    def scan(self, root, *, verify=False, rename_new=False):
+        return scan_root(
+            self.db, root, verify, rename=naming.auto if rename_new else None
+        )
 
-    def scan_inbox(self, folders=()):
-        return inbox.scan(self.db, folders)
+    def scan_inbox(self, folders=(), *, rename_new=False):
+        return inbox.scan(self.db, folders, rename=naming.auto if rename_new else None)
+
+    def name_tracks(self, ids, *, edit=None, plan=None):
+        """Preview filenames or apply an unchanged plan. Edit is (title, artist)."""
+        revision = self._revision()
+        rows, moves = naming.prepare(self.db, ids, edit)
+        paths = [(str(p), str(t)) for p, t, _ in moves]
+        token = digest(encode([rows, paths, edit]))
+        if plan is None:
+            return {"plan": token, "paths": paths, "sources": len(rows)}
+        if plan != token or self.db.in_transaction:
+            raise conflict("names_changed")
+        verified = [(p, t, r, verified_stamp(p, r)) for p, t, r in moves]
+        with inbox.relocating(self.db, verified) as apply_moves, self._atomic():
+            if revision != self._revision():
+                raise conflict("database_changed")
+            if edit is not None:
+                row = rows[0]
+                self.db.execute(
+                    "UPDATE songs SET title=?,artist=? WHERE id=?",
+                    (row["title"], row["artist"], row["song_id"]),
+                )
+            apply_moves()
+        return {"renamed": len(moves)}
 
     def pending(self):
         return inbox.pending(self.db)
@@ -99,6 +124,16 @@ class Library:
             dict(r)
             for r in self.db.execute("""SELECT id,name,count(song_id) total FROM playlists
             LEFT JOIN members ON playlist_id=id GROUP BY id ORDER BY name,id""")
+        ]
+
+    def playlists_for_song(self, song_id):
+        return [
+            dict(row)
+            for row in self.db.execute(
+                """SELECT id,name FROM playlists JOIN members ON playlist_id=id
+                WHERE song_id=? ORDER BY name,id""",
+                (song_id,),
+            )
         ]
 
     def create(self, name):

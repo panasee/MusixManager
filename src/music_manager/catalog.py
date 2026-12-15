@@ -3,6 +3,7 @@ import io
 import os
 import sqlite3
 import stat
+from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
 
@@ -170,7 +171,7 @@ def metadata(path):
         return " / ".join(str(v) for v in values).strip() if values else ""
 
     return (
-        tag("title", "TIT2") or path.stem,
+        tag("title", "TIT2"),
         tag("artist", "TPE1"),
         tag("album", "TALB"),
         audio.info.length,
@@ -178,7 +179,7 @@ def metadata(path):
     )
 
 
-def scan_root(db, root, verify, *, watched=None, allow_empty=False):
+def scan_root(db, root, verify, *, watched=None, allow_empty=False, rename=None):
     root = Path(root)
     if root.is_symlink() or root.is_junction():
         raise LibraryError("linked_root", "Scan root must not be a link")
@@ -198,6 +199,7 @@ def scan_root(db, root, verify, *, watched=None, allow_empty=False):
     }
     hashes = {r[0] for r in db.execute("SELECT sha256 FROM assets")}
     new = {}
+    candidates = []
     changed = []
     skipped = 0
     directories = {}
@@ -218,8 +220,33 @@ def scan_root(db, root, verify, *, watched=None, allow_empty=False):
             continue
         with path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if digest not in hashes and digest not in new:
-            new[digest] = (before.st_size, metadata(path))
+        fresh = digest not in hashes and digest not in new
+        naming = rename and (not old or old["sha256"] != digest)
+        if fresh or naming:
+            title, artist, album, duration, fmt = metadata(path)
+            if fresh:
+                new[digest] = (
+                    before.st_size,
+                    (title or path.stem, artist, album, duration, fmt),
+                )
+            if naming and title:
+                if digest in hashes:
+                    title, artist = db.execute(
+                        "SELECT title,artist FROM songs JOIN assets ON song_id=id WHERE sha256=?",
+                        (digest,),
+                    ).fetchone()
+                candidates.append(
+                    {
+                        "path": str(path),
+                        "root": str(root),
+                        "sha256": digest,
+                        "size": before.st_size,
+                        "mtime_ns": before.st_mtime_ns,
+                        "ctime_ns": before.st_ctime_ns,
+                        "title": title,
+                        "artist": artist,
+                    }
+                )
         if stamp(path.stat()) != observed[path]:
             raise conflict("file_changed")
         changed.append(
@@ -249,7 +276,8 @@ def scan_root(db, root, verify, *, watched=None, allow_empty=False):
         song = uuid4().hex
         songs.append((song, title, artist, album))
         assets.append((digest, song, size, duration, fmt))
-    with db:
+    moves = rename(db, candidates, observed) if candidates else nullcontext()
+    with moves as apply_moves, db:
         db.execute("BEGIN IMMEDIATE")
         if revision != db.execute("PRAGMA data_version").fetchone()[0]:
             raise conflict("database_changed_during_scan")
@@ -262,9 +290,11 @@ def scan_root(db, root, verify, *, watched=None, allow_empty=False):
             changed,
         )
         db.executemany("UPDATE sources SET available=0 WHERE path=?", missing)
+        renamed = apply_moves() if apply_moves else 0
     if watched is not None:
         watched.extend(map(str, directories))
     return {
+        **({"renamed": renamed} if rename else {}),
         "skipped_links": len(excluded),
         "new_songs": len(new),
         "hashed": len(changed),

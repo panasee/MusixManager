@@ -1,7 +1,9 @@
 import json
 import os
 import shutil
+from pathlib import Path
 from time import monotonic
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -9,7 +11,7 @@ import soundfile as sf
 from PySide6.QtCore import QMimeData, QPointF, Qt, QTimer
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMenu, QPushButton
+from PySide6.QtWidgets import QApplication, QLineEdit, QMenu, QPushButton
 
 from music_manager import Library
 from music_manager.desktop import Window, configure
@@ -64,6 +66,146 @@ def test_browse(window):
     window.empty_action.click()
     QTest.qWait(220)
     assert window.model.rowCount() == 3
+
+
+def open_action(window, row):
+    actions = []
+
+    def inspect_menu():
+        menu = QApplication.activePopupWidget()
+        actions.extend(menu.actions())
+        menu.close()
+
+    QTimer.singleShot(10, inspect_menu)
+    point = window.table.visualRect(window.model.index(row, 1)).center()
+    window.table.customContextMenuRequested.emit(point)
+    assert actions[0].text() == "打开"
+    return actions[0]
+
+
+def test_open_only_right_clicked_track(window, monkeypatch):
+    services = Mock()
+    monkeypatch.setattr("music_manager.desktop.QDesktopServices", services)
+    window.table.selectAll()
+    for row in (1, 0):
+        action = open_action(window, row)
+        assert action.isEnabled()
+        action.trigger()
+    opened = [call.args[0] for call in services.openUrl.call_args_list]
+    assert len(opened) == 2 and all(url.isLocalFile() for url in opened)
+    assert [Path(url.toLocalFile()) for url in opened] == [
+        Path(window.model.rows[row]["path"]) for row in (1, 0)
+    ]
+    assert len(window.selected_ids()) == 3
+
+
+def test_edit_track_preview_cancel_and_save(window, tmp_path, monkeypatch):
+    preview = Mock(side_effect=[False, True])
+    monkeypatch.setattr("music_manager.desktop.inspect_text", preview)
+    errors = Mock()
+    monkeypatch.setattr("music_manager.desktop.notice", errors)
+    original = tmp_path / "audio" / "second.flac"
+    data = original.read_bytes()
+    track = window.model.rows[1]
+
+    def fill():
+        dialog = QApplication.activeModalWidget()
+        title, artist = dialog.findChildren(QLineEdit)
+        title.setText("新标题")
+        artist.setText("歌手")
+        dialog.accept()
+
+    for accepted in (False, True):
+        QTimer.singleShot(20, fill)
+        window.edit_track(track)
+        wait_until_idle(window)
+        assert "新标题 - 歌手.flac" in preview.call_args.args[3]
+        assert original.exists() != accepted
+        errors.assert_not_called()
+    assert (original.parent / "新标题 - 歌手.flac").read_bytes() == data
+    updated = window.songs[track["song_id"]]
+    assert (updated["title"], updated["artist"]) == ("新标题", "歌手")
+
+
+def test_open_track_errors(window, tmp_path, monkeypatch):
+    messages = []
+    services = Mock()
+    services.openUrl.return_value = False
+    monkeypatch.setattr(
+        "music_manager.desktop.notice", lambda _, title, msg: messages.append(msg)
+    )
+    monkeypatch.setattr("music_manager.desktop.QDesktopServices", services)
+    path = tmp_path / "audio" / "second.flac"
+    window.open_track(path)
+    assert "默认播放器" in messages[-1]
+    path.rename(tmp_path / "moved.flac")
+    window.open_track(path)
+    assert "重新扫描" in messages[-1]
+    window.open_track(window.path)
+    assert len(messages) == 3
+    services.openUrl.assert_called_once()
+    with Library(window.path) as lib:
+        lib.scan(path.parent)
+    window.navigate("missing")
+    assert not open_action(window, 0).isEnabled()
+
+
+def test_details_show_current_playlists_for_song(window, monkeypatch):
+    shown = []
+    monkeypatch.setattr(
+        "music_manager.desktop.inspect_text",
+        lambda parent, title, summary, details: shown.append(details),
+    )
+    window.navigate("copies")
+    song = window.model.rows[0]["song_id"]
+    window.details(0)
+    assert "暂未加入任何歌单" in shown[-1]
+    with Library(window.path) as lib:
+        a = lib.create("A 歌单")
+        b = lib.create("B 歌单")
+        lib.add(b, [song])
+        lib.add(a, [song])
+    window.navigate(b)
+    window.table.doubleClicked.emit(window.model.index(0, 1))
+    assert "所属歌单（2）\n  •  A 歌单\n  •  B 歌单" in shown[-1]
+    assert "测试歌单" not in shown[-1]
+    with Library(window.path) as lib:
+        lib.remove(a, [song])
+        lib.rename(b, "改名后")
+    window.details(0)
+    assert "所属歌单（1）\n  •  改名后" in shown[-1]
+    assert "A 歌单" not in shown[-1]
+
+
+def test_sidebar_rename_targets_clicked_playlist_and_supports_undo(window, monkeypatch):
+    key = next(iter(window.playlists))
+    with Library(window.path) as lib:
+        lib.add(key, list(window.songs))
+        before = lib.playlist(key)
+        other = lib.create("另一个歌单")
+    window.navigate(other)
+    button = next(
+        b
+        for b in window.lists.findChildren(QPushButton)
+        if b.property("playlistId") == key
+    )
+    assert button.contextMenuPolicy() == Qt.ActionsContextMenu
+    action = button.actions()[0]
+    assert action.text() == "重命名歌单"
+    prompt = Mock(return_value=("新名字", True))
+    monkeypatch.setattr("music_manager.desktop.QInputDialog.getText", prompt)
+    action.trigger()
+    wait_until_idle(window)
+    assert prompt.call_args.kwargs["text"] == before["name"]
+    assert window.view == other and window.heading == "另一个歌单"
+    assert window.playlists[key]["name"] == "新名字"
+    with Library(window.path) as lib:
+        assert lib.playlist(key) == {**before, "name": "新名字"}
+    monkeypatch.setattr("music_manager.desktop.notice", lambda *args: True)
+    window.undo_btn.click()
+    wait_until_idle(window)
+    assert window.view == key and window.heading == before["name"]
+    assert not window.nav["inbox"].actions()
 
 
 def test_playlist_operations(window):
@@ -199,6 +341,40 @@ def test_shift_drag_between_playlists(window, monkeypatch):
 
 def displayed(window):
     return [row["song_id"] for row in window.model.rows]
+
+
+def test_add_menu_skips_existing_tracks_and_preserves_undo(window, monkeypatch):
+    notice = Mock(return_value=True)
+    monkeypatch.setattr("music_manager.desktop.notice", notice)
+    target = next(iter(window.playlists))
+    ids = displayed(window)
+    with Library(window.path) as lib:
+        lib.add(target, [ids[1]])
+        before = lib.playlist(target)["tracks"]
+
+    def add_selection():
+        menu = QMenu()
+        window.add_actions(menu)
+        menu.actions()[-1].trigger()
+        wait_until_idle(window)
+
+    window.table.selectAll()
+    add_selection()
+    assert "成功添加 2 首，已存在 1 首" in window.status.text()
+    with Library(window.path) as lib:
+        tracks = lib.playlist(target)["tracks"]
+        assert tracks[:1] == before
+        assert [t["song_id"] for t in tracks[1:]] == [ids[0], ids[2]]
+    window.table.selectRow(1)
+    add_selection()
+    assert "成功添加 0 首，已存在 1 首" in window.status.text()
+    notice.assert_not_called()
+    with Library(window.path) as lib:
+        assert lib.playlist(target)["tracks"] == tracks
+    window.undo_btn.click()
+    wait_until_idle(window)
+    with Library(window.path) as lib:
+        assert lib.playlist(target)["tracks"] == before
 
 
 def test_inbox_watcher_drag_and_menu(window, tmp_path, monkeypatch):

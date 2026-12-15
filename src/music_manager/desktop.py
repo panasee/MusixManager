@@ -18,12 +18,17 @@ from PySide6.QtCore import (
     Qt,
     QThread,
     QTimer,
+    QUrl,
 )
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QHeaderView,
     QInputDialog,
     QLineEdit,
@@ -38,6 +43,7 @@ from PySide6.QtWidgets import (
 )
 
 from .artwork import Panorama, icon
+from .catalog import AUDIO, check_location
 from .errors import LibraryError
 from .library import Library
 from .widgets import Tracks, TrackTable, button, configure, inspect_text, label, row
@@ -66,10 +72,12 @@ def error_message(error):
     if isinstance(error, LibraryError):
         if error.code == "restore_failed":
             return (
-                "歌单已回滚，部分文件无法移回。请核对以下路径后重新扫描。\n"
+                "数据库已回滚，部分文件无法移回。请核对以下路径后重新扫描。\n"
                 + "\n".join(error.details["paths"])
             )
         reason = {
+            "empty_title": "请填写有效的歌名。",
+            "missing_audio": "所选歌曲中有不可用的文件，请重新扫描。",
             "trash_failed": "系统无法将此文件移入回收站。请检查文件占用和磁盘设置，再重新扫描。",
             "snapshot_suffix": "全库歌单文件名必须以 .musix.json 结尾。",
             "conflict": "歌单、文件或曲库已变化，或撤销记录已失效。请刷新并重新操作。",
@@ -339,6 +347,11 @@ class Window(QMainWindow):
         btn.setIcon(icon(symbol, "#14402d" if active else "#bad2c6"))
         btn.setIconSize(QSize(19, 19))
         btn.setToolTip(text)
+        if key not in FILTERS:
+            btn.setContextMenuPolicy(Qt.ActionsContextMenu)
+            btn.addAction("重命名歌单").triggered.connect(
+                lambda: self.rename_playlist(key)
+            )
         if key not in FILTERS and not active:
             btn.setProperty("playlistId", key)
             btn.setAcceptDrops(True)
@@ -395,6 +408,7 @@ class Window(QMainWindow):
             "正在检查 inbox 和 library…",
             "scan_inbox",
             tuple(self.inbox_folders),
+            rename_new=True,
             done=scanned,
         )
 
@@ -542,7 +556,7 @@ class Window(QMainWindow):
         elif self.view == "all":
             title, hint, action = (
                 "把你的音乐带进来",
-                "选择本地音乐文件夹。只读取音频，不移动或改写原文件。",
+                "选择本地音乐文件夹，扫描时可按歌名和歌手自动命名。",
                 "选择音乐文件夹",
             )
         else:
@@ -620,7 +634,7 @@ class Window(QMainWindow):
                 self.navigate(result["playlist_id"])
             else:
                 self.refresh()
-            detail = f"新增 {result['inserted']} 首，已有 {result['skipped']} 首"
+            detail = f"成功添加 {result['inserted']} 首，已存在 {result['skipped']} 首"
             if result.get("moved"):
                 detail += f"，已移入 library {result['moved']} 个文件"
             if source:
@@ -676,7 +690,7 @@ class Window(QMainWindow):
         for btn in (self.up, self.down):
             btn.setVisible(self.order == "manual" and count > 0)
         if self.view == "inbox":
-            hint = "拖到左侧歌单或右键加入  ·  inbox 文件将移入 library，已有 library 文件保留原位"
+            hint = "新文件按标签自动命名  ·  加入歌单时，inbox 文件将移入 library"
         elif self.order == "manual":
             hint = "拖动调整自定义排序，松开即保存   ·   Ctrl / Shift 多选"
         else:
@@ -804,6 +818,9 @@ class Window(QMainWindow):
         box = QMessageBox(self)
         box.setTextFormat(Qt.PlainText)
         box.setWindowTitle("扫描音乐")
+        rename = QCheckBox("新文件有标题标签时自动改名为「歌名 - 歌手」")
+        rename.setChecked(True)
+        box.setCheckBox(rename)
         box.setText(
             f"{folder}\n\n快速扫描跳过未变化的文件。完整校验会重新计算全部音频的哈希，耗时更长。\n\n首次扫描会读取所有音频，可能触发网盘下载。"
         )
@@ -822,7 +839,7 @@ class Window(QMainWindow):
             notice(
                 self,
                 "扫描完成",
-                f"新增歌曲  {result['new_songs']}\n校验文件  {result['hashed']}\n跳过未变文件  {result['skipped']}\n新发现缺失路径  {result['missing']}\n跳过链接  {result['skipped_links']}",
+                f"新增歌曲  {result['new_songs']}\n自动改名  {result.get('renamed', 0)}\n校验文件  {result['hashed']}\n跳过未变文件  {result['skipped']}\n新发现缺失路径  {result['missing']}\n跳过链接  {result['skipped_links']}",
             )
 
         self.run_task(
@@ -830,6 +847,7 @@ class Window(QMainWindow):
             "scan",
             folder,
             verify=box.clickedButton() == verify,
+            rename_new=rename.isChecked(),
             done=scanned,
         )
 
@@ -931,17 +949,19 @@ class Window(QMainWindow):
 
         self.run_task("正在创建歌单…", "create", name, done=created)
 
+    def rename_playlist(self, key):
+        current = self.playlists[key]["name"]
+        name, ok = QInputDialog.getText(self, "重命名歌单", "歌单名称", text=current)
+        if ok and name.strip() != current:
+            self.run_task("正在保存…", "rename", key, name)
+
     def edit_menu(self):
         menu = QMenu(self)
         rename = menu.addAction("重命名歌单")
         delete = menu.addAction("删除歌单")
         action = menu.exec(self.edit_btn.mapToGlobal(self.edit_btn.rect().bottomLeft()))
         if action == rename:
-            name, ok = QInputDialog.getText(
-                self, "重命名歌单", "歌单名称", text=self.heading
-            )
-            if ok:
-                self.run_task("正在保存…", "rename", self.view, name)
+            self.rename_playlist(self.view)
         elif action == delete and notice(
             self,
             "删除歌单",
@@ -970,16 +990,9 @@ class Window(QMainWindow):
         for key, p in self.playlists.items():
             if key != self.view:
                 action = menu.addAction(p["name"].replace("&", "&&"))
-                if self.view == "inbox":
-                    action.triggered.connect(
-                        lambda checked=False, k=key: self.drop_tracks(k, keys, False)
-                    )
-                else:
-                    action.triggered.connect(
-                        lambda checked=False, k=key: self.run_task(
-                            "正在加入歌单…", "add", k, keys
-                        )
-                    )
+                action.triggered.connect(
+                    lambda checked=False, k=key: self.drop_tracks(k, keys, False)
+                )
 
     def add_menu(self):
         menu = QMenu(self)
@@ -1088,16 +1101,21 @@ class Window(QMainWindow):
             return
         if index.row() not in self.selected():
             self.table.selectRow(index.row())
+        track = self.model.rows[index.row()]
         menu = QMenu(self)
+        open_action = menu.addAction("打开")
+        open_action.setEnabled(bool(track["available"] and track["path"]))
+        open_action.triggered.connect(lambda: self.open_track(track["path"]))
         menu.addAction("查看歌曲详情", lambda: self.details(index.row()))
+        edit = menu.addAction("编辑歌名和歌手…", lambda: self.edit_track(track))
+        edit.setEnabled(bool(track["available"]))
+        menu.addAction(
+            "按歌名 - 歌手整理文件名…", lambda: self.name_tracks(self.selected_ids())
+        )
         self.add_actions(menu.addMenu("加入歌单"))
         if self.is_list:
             menu.addAction("移出歌单", self.remove)
-        sources = [
-            s
-            for s in self.sources[self.model.rows[index.row()]["song_id"]]
-            if s["available"]
-        ]
+        sources = [s for s in self.sources[track["song_id"]] if s["available"]]
         menu.addSeparator()
         if len(sources) > 1 and len(self.selected()) == 1:
             files = menu.addMenu("删除本地文件…")
@@ -1111,6 +1129,79 @@ class Window(QMainWindow):
             action.setEnabled(bool(sources) and len(self.selected()) == 1)
             action.triggered.connect(lambda: self.recycle(sources[0]))
         menu.exec(self.table.viewport().mapToGlobal(point))
+
+    def edit_track(self, track):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("编辑歌名和歌手")
+        form = QFormLayout(dialog)
+        form.setContentsMargins(24, 22, 24, 20)
+        form.setSpacing(14)
+        title = QLineEdit(track["title"])
+        artist = QLineEdit(track["artist"])
+        artist.setPlaceholderText("可留空，文件名将只用歌名")
+        form.addRow("歌名", title)
+        form.addRow("歌手", artist)
+        form.addRow(label("同时修改本地文件名，不改写音频标签。", "muted"))
+        buttons = QDialogButtonBox()
+        buttons.addButton("取消", QDialogButtonBox.RejectRole)
+        preview = buttons.addButton("预览改名", QDialogButtonBox.AcceptRole)
+        preview.setObjectName("primary")
+        title.textChanged.connect(lambda value: preview.setEnabled(bool(value.strip())))
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(dialog.accept)
+        form.addRow(buttons)
+        if dialog.exec() == QDialog.Accepted:
+            self.name_tracks([track["song_id"]], (title.text(), artist.text()))
+
+    def name_tracks(self, ids, edit=None):
+        def saved(result):
+            self.refresh()
+            self.flash(f"已保存，重命名 {result['renamed']} 个文件")
+
+        def preview(result):
+            paths = result["paths"]
+            if not edit and not paths:
+                self.flash("文件名已符合命名规则")
+                return
+            details = "\n\n".join(f"{old}\n→ {new}" for old, new in paths)
+            if edit:
+                details = (
+                    f"歌名    {edit[0].strip()}\n歌手    {edit[1].strip()}\n\n"
+                    + details
+                )
+            if inspect_text(
+                self,
+                "重命名预览",
+                f"将重命名 {len(paths)} 个文件。网盘可能同步改名，歌单撤销不恢复文件名。",
+                details,
+                "确认保存",
+            ):
+                self.run_task(
+                    "正在保存歌曲信息…",
+                    "name_tracks",
+                    ids,
+                    edit=edit,
+                    plan=result["plan"],
+                    done=saved,
+                )
+
+        self.run_task("正在检查文件名…", "name_tracks", ids, edit=edit, done=preview)
+
+    def open_track(self, filename):
+        path = Path(filename)
+        if not path.is_absolute() or path.suffix.lower() not in AUDIO:
+            notice(self, "无法打开", "请选择本地音频文件。")
+            return
+        try:
+            check_location(path)
+            available = path.is_file()
+        except (OSError, LibraryError):
+            available = False
+        if not available:
+            notice(self, "无法打开", "文件已移动或不可访问，请重新扫描文件夹。")
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            notice(self, "无法打开", "请检查系统是否已为此音频格式设置默认播放器。")
 
     def recycle(self, item):
         filename = item["path"]
@@ -1142,11 +1233,23 @@ class Window(QMainWindow):
     def details(self, i):
         track = self.model.rows[i]
         sources = self.sources[track["song_id"]]
+        try:
+            with Library(self.path) as lib:
+                playlists = lib.playlists_for_song(track["song_id"])
+        except ERRORS as error:
+            notice(self, "加载歌曲详情失败", error_message(error))
+            return
         lines = [
             f"艺术家    {track['artist']}",
             "专辑    " + track["album"],
-            "歌曲 ID    " + track["song_id"],
+            "",
         ]
+        if playlists:
+            lines.append(f"所属歌单（{len(playlists)}）")
+            lines.extend(f"  •  {p['name']}" for p in playlists)
+        else:
+            lines.append("所属歌单    暂未加入任何歌单")
+        lines.extend(["", "歌曲 ID    " + track["song_id"]])
         for item in sources:
             lines.extend(
                 [
