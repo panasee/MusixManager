@@ -1,0 +1,25 @@
+[project]
+name = "musix-manager"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["mutagen>=1.47,<2", "typer>=0.16,<1", "pydantic>=2,<3"]
+
+[project.scripts]
+music-manager = "music_manager.cli:main"
+
+[project.optional-dependencies]
+desktop = ["PySide6-Essentials>=6.8,<7"]
+
+[project.gui-scripts]
+musix = "music_manager.desktop:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.13"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "music_manager"
+
+[dependency-groups]
+dev = ["pytest>=8", "soundfile>=0.13", "ruff>=0.11", "PySide6-Essentials>=6.8,<7"]
+bundle = ["pyinstaller>=6.15,<7"]
