@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from . import inbox
 from .catalog import checked_stamp, connect, scan_root, verified_stamp
 from .errors import LibraryError, conflict
 from .exchange import check_capacity, match, read_tracks, write_playlist
@@ -59,6 +60,31 @@ class Library:
 
     def scan(self, root, *, verify=False):
         return scan_root(self.db, root, verify)
+
+    def scan_inbox(self, folders=()):
+        return inbox.scan(self.db, folders)
+
+    def pending(self):
+        return inbox.pending(self.db)
+
+    def organize(self, target, selection, *, new_name=None, dry_run=True):
+        """Use the selected subset of pending() as a snapshot of authorized sources."""
+        if (target is None) == (new_name is None) or self.db.in_transaction:
+            raise LibraryError(
+                "invalid_input", "Expected one playlist and a fresh transaction"
+            )
+        revision = self._revision()
+        moves = inbox.plan(self.db, selection)
+        if dry_run:
+            return [(str(src), str(dst)) for src, dst, _, _ in moves]
+        with inbox.relocating(self.db, moves) as apply_moves, self._atomic():
+            if self._revision() != revision:
+                raise conflict("database_changed")
+            if new_name is not None:
+                target = self.create(new_name)
+            result = self.transfer(target, list(selection))
+            apply_moves()
+        return dict(result, playlist_id=target, moved=len(moves))
 
     def songs(self):
         return [
