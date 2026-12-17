@@ -421,6 +421,68 @@ class Library:
                 raise LibraryError("trash_failed", "Unable to move file to trash")
         return {"operation": "recycle"}
 
+    def cleanup_missing(self, ids=None, *, plan=None):
+        """Preview or confirm catalog cleanup. No selection means unassigned songs only."""
+        selected = None if ids is None else set(ids)
+        with self._atomic():
+            groups = {}
+            for row in self.songs():
+                key = row["song_id"]
+                if selected is None or key in selected:
+                    groups.setdefault(key, []).append(row)
+            tracks = {}
+            affected = {}
+            for key, rows in groups.items():
+                if any(r["available"] for r in rows):
+                    continue
+                lists = self.playlists_for_song(key)
+                if selected is None and lists:
+                    continue
+                # A restored file may not have been rescanned yet.
+                for row in rows:
+                    try:
+                        Path(row["path"]).stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    break
+                else:
+                    tracks[key] = {"sources": rows, "playlists": lists}
+                    for playlist in lists:
+                        affected.setdefault(playlist["id"], []).append(key)
+            if selected is not None and tracks.keys() != selected:
+                raise conflict("source_changed")
+            token = digest(encode(tracks))
+            if plan is None:
+                return {"plan": token, "tracks": list(tracks.values())}
+            if plan != token:
+                raise conflict("catalog_changed")
+
+            # Undo snapshots may reference songs no longer in a playlist.
+            invalidated = set(affected)
+            operations = []
+            for pid, op, before in self.db.execute(
+                "SELECT playlist_id,operation_id,before_json FROM undo"
+            ):
+                if pid in affected or any(
+                    m[0] in tracks for m in json.loads(before)["members"]
+                ):
+                    invalidated.add(pid)
+                    operations.append(op)
+            for pid, members in affected.items():
+                self.remove(pid, members)
+            self.db.executemany(
+                "DELETE FROM undo WHERE playlist_id=?", [(pid,) for pid in invalidated]
+            )
+            keys = [(key,) for key in tracks]
+            self.db.executemany(
+                """DELETE FROM sources WHERE available=0 AND sha256 IN
+                (SELECT sha256 FROM assets WHERE song_id=?)""",
+                keys,
+            )
+            self.db.executemany("DELETE FROM assets WHERE song_id=?", keys)
+            self.db.executemany("DELETE FROM songs WHERE id=?", keys)
+            return {"removed": len(keys), "invalidated": operations}
+
     def remove(self, playlist_id, song_ids):
         return self._edit(playlist_id, "remove", song_ids)
 

@@ -222,6 +222,10 @@ class Window(QMainWindow):
         self.export_btn = button("导出", "out", self.export, "flat")
         self.edit_btn = button("", "more", self.edit_menu, "flat")
         self.edit_btn.setToolTip("重命名、删除歌单")
+        self.cleanup_btn = button("一键清理", None, self.cleanup_missing, "flat")
+        self.cleanup_btn.setToolTip(
+            "清理全库中未加入任何歌单的失效记录，不受搜索条件限制"
+        )
         self.add_btn = button("加入歌单", "plus", self.add_menu)
         self.up = button("", "up", lambda: self.move_selection(-1), "flat")
         self.down = button("", "down", lambda: self.move_selection(1), "flat")
@@ -236,6 +240,7 @@ class Window(QMainWindow):
             self.import_btn,
             self.export_btn,
             self.edit_btn,
+            self.cleanup_btn,
             self.add_btn,
         ):
             bar.addWidget(btn)
@@ -497,6 +502,7 @@ class Window(QMainWindow):
         for b in (self.import_btn, self.export_btn, self.edit_btn):
             b.setVisible(self.is_list)
         self.export_btn.setEnabled(bool(self.rows))
+        self.cleanup_btn.setVisible(self.view == "missing" and bool(self.rows))
         self.filter_rows()
 
     def filter_rows(self):
@@ -1115,6 +1121,9 @@ class Window(QMainWindow):
         self.add_actions(menu.addMenu("加入歌单"))
         if self.is_list:
             menu.addAction("移出歌单", self.remove)
+        if self.view == "missing":
+            ids = self.selected_ids()
+            menu.addAction("清理失效记录…", lambda: self.cleanup_missing(ids))
         sources = [s for s in self.sources[track["song_id"]] if s["available"]]
         menu.addSeparator()
         if len(sources) > 1 and len(self.selected()) == 1:
@@ -1152,6 +1161,51 @@ class Window(QMainWindow):
         form.addRow(buttons)
         if dialog.exec() == QDialog.Accepted:
             self.name_tracks([track["song_id"]], (title.text(), artist.text()))
+
+    def cleanup_missing(self, ids=None):
+        def saved(result):
+            if self.last_edit and any(
+                self.last_edit.get(key) in result["invalidated"]
+                for key in ("operation_id", "paired")
+            ):
+                self.last_edit = None
+                self.undo_btn.setEnabled(False)
+            self.refresh()
+            self.flash(f"已清理 {result['removed']} 条失效记录")
+
+        def preview(result):
+            tracks = result["tracks"]
+            if not tracks:
+                self.flash("没有可清理的记录。已跳过有歌单关联或文件已恢复的歌曲。")
+                return
+            details = []
+            for track in tracks:
+                sources = track["sources"]
+                song = sources[0]
+                names = "、".join(p["name"] for p in track["playlists"])
+                paths = "\n".join(s["path"] for s in sources)
+                details.append(
+                    f"{song['title']} - {song['artist']}\n关联歌单  {names or '无'}\n{paths}"
+                )
+            scope = (
+                "范围为全库，跳过已加入歌单的歌曲，不受搜索条件限制。"
+                if ids is None
+                else "这些歌曲也将从下列关联歌单中移除。"
+            )
+            if inspect_text(
+                self,
+                "清理失效记录",
+                f"将永久清理 {len(tracks)} 条曲库记录。{scope}"
+                "不会删除本地文件。此操作不可撤销，相关歌单的撤销记录也会清除。",
+                "\n\n".join(details),
+                "确认清理",
+                cancel_default=True,
+            ):
+                self.run_task(
+                    "正在清理…", "cleanup_missing", ids, plan=result["plan"], done=saved
+                )
+
+        self.run_task("正在核对失效记录…", "cleanup_missing", ids, done=preview)
 
     def name_tracks(self, ids, edit=None):
         def saved(result):

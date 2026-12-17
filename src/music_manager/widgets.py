@@ -314,7 +314,9 @@ class Tracks(QAbstractTableModel):
             return f
 
 
-def inspect_text(parent, title, summary, details, confirm=None):
+def inspect_text(
+    parent, title, summary, details, confirm=None, *, cancel_default=False
+):
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     dialog.resize(600, 430)
@@ -330,7 +332,12 @@ def inspect_text(parent, title, summary, details, confirm=None):
     box.setReadOnly(True)
     layout.addWidget(box)
     buttons = QDialogButtonBox()
-    buttons.addButton("取消" if confirm else "关闭", QDialogButtonBox.RejectRole)
+    cancel = buttons.addButton(
+        "取消" if confirm else "关闭", QDialogButtonBox.RejectRole
+    )
+    if cancel_default:
+        cancel.setDefault(True)
+        cancel.setFocus()
     if confirm:
         buttons.addButton(confirm, QDialogButtonBox.AcceptRole).setObjectName("primary")
     buttons.accepted.connect(dialog.accept)

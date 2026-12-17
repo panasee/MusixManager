@@ -51,6 +51,90 @@ def wait_until_idle(win):
     assert win.job is None
 
 
+def test_cleanup_missing(window, tmp_path, monkeypatch):
+    folder = tmp_path / "audio"
+    for name in ("second.flac", "third.flac", "same.flac"):
+        (folder / name).rename(tmp_path / name)
+    with Library(window.path) as lib:
+        lib.scan(folder)
+        ids = {r["title"]: r["song_id"] for r in lib.songs()}
+        pid = lib.playlists()[0]["id"]
+        edit = lib.add(pid, [ids["second"], ids["first"]])
+        other = lib.add(lib.create("其他歌单"), [ids["first"]])
+        lib.db.execute("UPDATE songs SET title='second' WHERE id=?", (ids["first"],))
+        lib.db.commit()
+    window.last_edit = edit
+    window.undo_btn.setEnabled(True)
+    assert not window.cleanup_btn.isVisible()
+    window.navigate("missing")
+    assert window.cleanup_btn.isVisible()
+    assert window.model.rowCount() == 2
+    confirm = Mock(return_value=False)
+    monkeypatch.setattr("music_manager.desktop.inspect_text", confirm)
+    window.table.selectAll()
+    actions = []
+
+    def choose():
+        menu = QApplication.activePopupWidget()
+        actions.extend(a for a in menu.actions() if a.text() == "清理失效记录…")
+        menu.close()
+
+    QTimer.singleShot(10, choose)
+    window.context(window.table.visualRect(window.model.index(0, 1)).center())
+    actions[0].trigger()
+    wait_until_idle(window)
+    details = confirm.call_args.args[3]
+    assert "测试歌单" in details and "third.flac" in details
+    assert window.model.rowCount() == 2
+    confirm.return_value = True
+    window.cleanup_btn.click()
+    wait_until_idle(window)
+    assert "second.flac" not in confirm.call_args.args[3]
+    assert window.model.rowCount() == 1
+    assert window.last_edit == edit
+    window.cleanup_missing([ids["second"]])
+    wait_until_idle(window)
+    assert window.model.rowCount() == 0
+    assert window.last_edit is None and not window.undo_btn.isEnabled()
+    with Library(window.path) as lib:
+        assert {r["song_id"] for r in lib.songs()} == {ids["first"]}
+        assert (
+            lib.db.execute(
+                "SELECT position FROM members WHERE playlist_id=?", (pid,)
+            ).fetchone()[0]
+            == 0
+        )
+        assert not lib.db.execute("PRAGMA foreign_key_check").fetchall()
+        lib.undo(other["operation_id"])
+    assert (folder / "first.flac").is_file()
+    assert (tmp_path / "second.flac").is_file()
+
+
+def test_cleanup_rechecks_plan(window, tmp_path):
+    from music_manager.errors import LibraryError
+
+    folder = tmp_path / "audio"
+    path = folder / "third.flac"
+    path.rename(tmp_path / path.name)
+    with Library(window.path) as lib:
+        lib.scan(folder)
+        ids = {r["title"]: r["song_id"] for r in lib.songs()}
+        with pytest.raises(LibraryError):
+            lib.cleanup_missing([ids["first"]])
+        plan = lib.cleanup_missing()["plan"]
+        pid = lib.playlists()[0]["id"]
+        lib.add(pid, [ids["third"]])
+        with pytest.raises(LibraryError):
+            lib.cleanup_missing(plan=plan)
+        selection = [ids["third"]]
+        plan = lib.cleanup_missing(selection)["plan"]
+        (tmp_path / path.name).rename(path)
+        with pytest.raises(LibraryError):
+            lib.cleanup_missing(selection, plan=plan)
+        assert lib.playlists_for_song(ids["third"])
+        assert path.is_file()
+
+
 def test_browse(window):
     assert window.model.rowCount() == 3
     window.nav["copies"].click()
